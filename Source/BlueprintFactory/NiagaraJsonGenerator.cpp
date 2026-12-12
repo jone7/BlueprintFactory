@@ -11,6 +11,7 @@
 #include "NiagaraNodeOutput.h"
 #include "NiagaraNodeCustomHlsl.h"
 #include "NiagaraNodeAssignment.h"
+#include "NiagaraNodeFunctionCall.h"
 #include "ViewModels/Stack/NiagaraParameterHandle.h"
 #include "NiagaraSystemFactoryNew.h"
 #include "NiagaraEditorUtilities.h"
@@ -24,8 +25,13 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Misc/PackageName.h"
+#include "Misc/PackagePath.h"
+#include "Misc/ScopeExit.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformFileManager.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/Texture2D.h"
 #include "Materials/MaterialInterface.h"
 #include "UObject/UnrealType.h"
 #include "UObject/SavePackage.h"
@@ -116,6 +122,454 @@ public:
 	}
 };
 
+namespace
+{
+	/** 图集配方只声明资产与局部粒子运动，原有两个配方仍由各自基础逻辑处理。 */
+	struct FLocalSpriteFlipbookSpec
+	{
+		/** 资产标识及可选只读 EffectType。 */
+		FString Name, Material, Atlas, EffectType;
+		/** 唯一材质绑定名与渲染朝向。 */
+		FName MaterialParameter;
+		bool bLocalFacing = false;
+		bool bBlendFrames = false;
+		/** 图集尺寸和闭区间帧索引。 */
+		FIntPoint Grid, Frames;
+		/** 秒、厘米与每秒厘米。 */
+		FVector2f Lifetime, SpriteSize;
+		FVector3f SpawnExtent, Velocity;
+		FBox Bounds;
+	};
+
+	/** 只接收确实可转换成 Niagara 浮点参数的 JSON 数组。 */
+	bool ReadFlipbookNumbers(const FJsonObject& Json, const TCHAR* Field, TArrayView<double> Target)
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+		if (!Json.TryGetArrayField(Field, Values) || Values->Num() != Target.Num()) return false;
+		for (int32 Index = 0; Index < Target.Num(); ++Index)
+		{
+			double& Value = Target[Index];
+			if ((*Values)[Index]->Type != EJson::Number || !(*Values)[Index]->TryGetNumber(Value)
+				|| !FMath::IsFinite(Value) || !FMath::IsFinite(float(Value)))
+				return false;
+		}
+		return true;
+	}
+
+	/** 发布的资源使用项目内对象路径，避免相对目录或编辑器模板依赖。 */
+	bool ReadFlipbookAsset(const FJsonObject& Json, const TCHAR* Field, FString& Path)
+	{
+		return Json.HasTypedField<EJson::String>(Field) && Json.TryGetStringField(Field, Path)
+			&& Path.StartsWith(TEXT("/Game/"), ESearchCase::CaseSensitive)
+			&& FPackageName::IsValidObjectPath(Path) && !FPackageName::ObjectPathToObjectName(Path).IsEmpty()
+			&& Path.Contains(TEXT("."));
+	}
+
+	/** 校验 GPU/CPU 都以 float 表示的整数帧索引和实际运动包围盒。 */
+	bool ParseLocalSpriteFlipbook(const FJsonObject& Json, FLocalSpriteFlipbookSpec& Spec, FString& Error)
+	{
+		const TSet<FString> Allowed = {TEXT("SchemaVersion"), TEXT("Preset"), TEXT("Name"), TEXT("DefaultMaterial"),
+			TEXT("AtlasTexture"), TEXT("EffectTypePath"), TEXT("MaterialParameter"), TEXT("SpawnRate"), TEXT("SpawnHalfExtent"),
+			TEXT("LocalVelocity"), TEXT("Lifetime"), TEXT("SizeRange"), TEXT("SubImageSize"), TEXT("FrameRange"),
+			TEXT("FixedBoundsMin"), TEXT("FixedBoundsMax"), TEXT("FacingMode"), TEXT("BlendFrames")};
+		for (const auto& Pair : Json.Values)
+		{
+			const FString Key(Pair.Key);
+			if (!Allowed.Contains(Key)) { Error = TEXT("Unknown field: ") + Key; return false; }
+		}
+
+		FString MaterialParameter;
+		if (!Json.HasTypedField<EJson::Number>(TEXT("SchemaVersion"))
+			|| !Json.HasTypedField<EJson::String>(TEXT("Name")) || !Json.TryGetStringField(TEXT("Name"), Spec.Name) || Spec.Name.IsEmpty()
+			|| !ReadFlipbookAsset(Json, TEXT("DefaultMaterial"), Spec.Material)
+			|| !ReadFlipbookAsset(Json, TEXT("AtlasTexture"), Spec.Atlas)
+			|| (Json.HasField(TEXT("EffectTypePath")) && !ReadFlipbookAsset(Json, TEXT("EffectTypePath"), Spec.EffectType))
+			|| !Json.TryGetStringField(TEXT("MaterialParameter"), MaterialParameter)
+			|| !MaterialParameter.StartsWith(TEXT("User."), ESearchCase::CaseSensitive)
+			|| MaterialParameter.Len() <= 5 || MaterialParameter.Len() > 64
+			|| MaterialParameter.Contains(TEXT("..")) || MaterialParameter.EndsWith(TEXT(".")))
+		{ Error = TEXT("Invalid asset identity or MaterialParameter."); return false; }
+		for (const TCHAR Character : MaterialParameter.Mid(5))
+			if (!FChar::IsAlnum(Character) && Character != TEXT('_') && Character != TEXT('.'))
+			{ Error = TEXT("Invalid MaterialParameter name."); return false; }
+		Spec.MaterialParameter = FName(*MaterialParameter);
+		if (Spec.MaterialParameter == TEXT("User.SpawnRate") || Spec.MaterialParameter == TEXT("User.SpawnHalfExtent")
+			|| Spec.MaterialParameter == TEXT("User.LocalVelocity") || Spec.MaterialParameter == TEXT("User.Lifetime")
+			|| Spec.MaterialParameter == TEXT("User.SizeRange") || Spec.MaterialParameter == TEXT("User.FrameRange"))
+		{ Error = TEXT("MaterialParameter conflicts with a typed User input."); return false; }
+
+		double SpawnRate = 0.0;
+		if (Json.HasField(TEXT("SpawnRate")) && (!Json.HasTypedField<EJson::Number>(TEXT("SpawnRate"))
+			|| !Json.TryGetNumberField(TEXT("SpawnRate"), SpawnRate) || SpawnRate != 0.0))
+		{ Error = TEXT("LocalSpriteFlipbook must have zero default SpawnRate."); return false; }
+		FString Facing = TEXT("Camera");
+		if ((Json.HasField(TEXT("FacingMode")) && !Json.TryGetStringField(TEXT("FacingMode"), Facing))
+			|| (Facing != TEXT("Camera") && Facing != TEXT("LocalAxes"))
+			|| (Json.HasField(TEXT("BlendFrames")) && (!Json.HasTypedField<EJson::Boolean>(TEXT("BlendFrames"))
+				|| !Json.TryGetBoolField(TEXT("BlendFrames"), Spec.bBlendFrames))))
+		{ Error = TEXT("Invalid FacingMode or BlendFrames."); return false; }
+		Spec.bLocalFacing = Facing == TEXT("LocalAxes");
+
+		double Grid[2], Frames[2], Lifetime[2], Size[2], Extent[3], Velocity[3], Min[3], Max[3];
+		if (!ReadFlipbookNumbers(Json, TEXT("SubImageSize"), Grid) || !ReadFlipbookNumbers(Json, TEXT("FrameRange"), Frames)
+			|| !ReadFlipbookNumbers(Json, TEXT("Lifetime"), Lifetime) || !ReadFlipbookNumbers(Json, TEXT("SizeRange"), Size)
+			|| !ReadFlipbookNumbers(Json, TEXT("SpawnHalfExtent"), Extent) || !ReadFlipbookNumbers(Json, TEXT("LocalVelocity"), Velocity)
+			|| !ReadFlipbookNumbers(Json, TEXT("FixedBoundsMin"), Min) || !ReadFlipbookNumbers(Json, TEXT("FixedBoundsMax"), Max))
+		{ Error = TEXT("Invalid numeric array in LocalSpriteFlipbook."); return false; }
+
+		// 索引键入 float；连续精确的整数范围决定最大可验证帧数。
+		constexpr double MaxExactFloatIndex = 1 << 24;
+		const double FrameCount = Grid[0] * Grid[1];
+		if (Grid[0] < 1 || Grid[1] < 1 || FrameCount > MaxExactFloatIndex
+			|| FMath::FloorToDouble(Grid[0]) != Grid[0] || FMath::FloorToDouble(Grid[1]) != Grid[1]
+			|| Frames[0] < 0 || Frames[1] < Frames[0] || Frames[1] >= FrameCount
+			|| FMath::FloorToDouble(Frames[0]) != Frames[0] || FMath::FloorToDouble(Frames[1]) != Frames[1])
+		{ Error = TEXT("Invalid atlas dimensions or inclusive frame range."); return false; }
+		Spec.Grid = FIntPoint(int32(Grid[0]), int32(Grid[1]));
+		Spec.Frames = FIntPoint(int32(Frames[0]), int32(Frames[1]));
+		if (!(float(Lifetime[0]) > 0) || Lifetime[1] < Lifetime[0] || !(float(Size[0]) > 0) || !(float(Size[1]) > 0))
+		{ Error = TEXT("Lifetime must be positive and ordered; both sprite sizes must be positive."); return false; }
+		Spec.Lifetime = FVector2f(float(Lifetime[0]), float(Lifetime[1]));
+		Spec.SpriteSize = FVector2f(float(Size[0]), float(Size[1]));
+		Spec.SpawnExtent = FVector3f(float(Extent[0]), float(Extent[1]), float(Extent[2]));
+		Spec.Velocity = FVector3f(float(Velocity[0]), float(Velocity[1]), float(Velocity[2]));
+		Spec.Bounds = FBox(FVector(Min[0], Min[1], Min[2]), FVector(Max[0], Max[1], Max[2]));
+		// 任意朝向的正方形以半对角线包住，运动使用 Niagara 实际存放的数值。
+		const double Margin = double(FMath::Max(Spec.SpriteSize.X, Spec.SpriteSize.Y)) * UE_SQRT_2 * 0.5;
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			const double End = double(Spec.Velocity[Axis]) * Spec.Lifetime.Y;
+			const double E = Spec.SpawnExtent[Axis];
+			if (E <= 0 || Min[Axis] > -E + FMath::Min(0.0, End) - Margin
+				|| Max[Axis] < E + FMath::Max(0.0, End) + Margin)
+			{ Error = TEXT("Fixed bounds must cover the local trajectory and largest sprite."); return false; }
+		}
+		return true;
+	}
+
+	/** 内嵌动态输入的图是回读的事实来源，避免把原 JSON 当成已安装连线。 */
+	bool HasFlipbookExpression(UNiagaraGraph* Graph, FName Variable, const FString& Expected)
+	{
+		if (!Graph) return false;
+		TArray<UNiagaraNodeAssignment*> Assignments;
+		Graph->GetNodesOfClass(Assignments);
+		for (UNiagaraNodeAssignment* Assignment : Assignments)
+		{
+			if (!Assignment->GetAssignmentTargets().ContainsByPredicate(
+				[Variable](const FNiagaraVariable& Target) { return Target.GetName() == Variable; })) continue;
+			const FNiagaraParameterHandle Handle = FNiagaraParameterHandle::CreateAliasedModuleParameterHandle(
+				FNiagaraParameterHandle(*(TEXT("Module.") + Variable.ToString())), Assignment);
+			const UEdGraphPin* Input = FNiagaraStackGraphUtilities::GetStackFunctionInputOverridePin(*Assignment, Handle);
+			if (!Input || Input->LinkedTo.Num() != 1) continue;
+			const auto* Dynamic = Cast<UNiagaraNodeFunctionCall>(Input->LinkedTo[0]->GetOwningNode());
+			const UNiagaraScriptSource* Source = Dynamic ? Dynamic->GetFunctionScriptSource() : nullptr;
+			if (!Source || !Source->NodeGraph) continue;
+			TArray<UNiagaraNodeCustomHlsl*> Expressions;
+			Source->NodeGraph->GetNodesOfClass(Expressions);
+			if (Expressions.Num() != 1) continue;
+			const auto* Property = FindFProperty<FStrProperty>(Expressions[0]->GetClass(), TEXT("CustomHlsl"));
+			if (Property && Property->GetPropertyValue_InContainer(Expressions[0]) == Expected) return true;
+		}
+		return false;
+	}
+
+	/** 验证发射率来自 User 参数的图连线。 */
+	bool HasFlipbookRateLink(UNiagaraGraph* Graph, const FNiagaraVariable& Rate)
+	{
+		if (!Graph) return false;
+		TArray<UNiagaraNodeFunctionCall*> Modules;
+		Graph->GetNodesOfClass(Modules);
+		for (UNiagaraNodeFunctionCall* Module : Modules)
+		{
+			if (!Module->FunctionScript
+				|| Module->FunctionScript->GetPathName() != TEXT("/Niagara/Modules/Emitter/SpawnRate.SpawnRate")) continue;
+			const FNiagaraParameterHandle Handle = FNiagaraParameterHandle::CreateAliasedModuleParameterHandle(
+				FNiagaraParameterHandle(TEXT("Module.SpawnRate")), Module);
+			const UEdGraphPin* Input = FNiagaraStackGraphUtilities::GetStackFunctionInputOverridePin(*Module, Handle);
+			if (Input && Input->LinkedTo.Num() == 1)
+			{
+				const UEdGraphPin* Linked = Input->LinkedTo[0];
+				if (Linked->PinName == Rate.GetName()
+					&& GetDefault<UEdGraphSchema_Niagara>()->PinToTypeDefinition(Linked) == Rate.GetType())
+					return true;
+			}
+		}
+		return false;
+	}
+
+	/** 分图集格数，不信任运行时改过的帧范围，始终将索引限制在有效格内。 */
+	FString MakeFlipbookFrameExpression(FIntPoint Grid, bool bBlendFrames)
+	{
+		const int32 MaxIndex = Grid.X * Grid.Y - 1;
+		const FString First = FString::Printf(TEXT("floor(clamp(User.FrameRange.x, 0.0, %d.0))"), MaxIndex);
+		const FString Last = FString::Printf(TEXT("max(%s, floor(clamp(User.FrameRange.y, 0.0, %d.0)))"), *First, MaxIndex);
+		const FString Frame = FString::Printf(TEXT("min(%s, %s + (%s - %s + 1.0) * saturate(Particles.Age / Particles.Lifetime))"),
+			*Last, *First, *Last, *First);
+		return bBlendFrames ? Frame : TEXT("floor(") + Frame + TEXT(")");
+	}
+
+	/** 回读编译过的系统、类型化默认值、渲染器与实际连线；旧摘要字段继续保留。 */
+	bool DescribeLocalSpriteFlipbook(UNiagaraSystem& System, FJsonObject& Json)
+	{
+		const auto& Store = System.GetExposedParameters();
+		const FNiagaraVariable Rate(FNiagaraTypeDefinition::GetFloatDef(), TEXT("User.SpawnRate"));
+		const FNiagaraVariable Extent(FNiagaraTypeDefinition::GetVec3Def(), TEXT("User.SpawnHalfExtent"));
+		const FNiagaraVariable Velocity(FNiagaraTypeDefinition::GetVec3Def(), TEXT("User.LocalVelocity"));
+		const FNiagaraVariable Range(FNiagaraTypeDefinition::GetVec2Def(), TEXT("User.FrameRange"));
+		if (Store.IndexOf(Velocity) == INDEX_NONE || System.GetEmitterHandles().Num() != 1) return false;
+		const auto Instance = System.GetEmitterHandles()[0].GetInstance();
+		const auto* Data = Instance.GetEmitterData();
+		if (!Data || Data->GetRenderers().Num() != 1) return false;
+		const auto* Sprite = Cast<UNiagaraSpriteRendererProperties>(Data->GetRenderers()[0]);
+		const auto* Source = Cast<UNiagaraScriptSource>(Data->GraphSource);
+		if (!Sprite || !Source) return false;
+		const FNiagaraVariable& MaterialVariable = Sprite->MaterialUserParamBinding.Parameter;
+		const bool bTypedMaterial = MaterialVariable.GetType() == FNiagaraTypeDefinition(UMaterialInterface::StaticClass())
+			&& Store.IndexOf(MaterialVariable) != INDEX_NONE;
+		const auto* Material = bTypedMaterial ? Cast<UMaterialInterface>(Store.GetUObject(MaterialVariable).Get()) : nullptr;
+		const auto RateValue = Store.GetParameterOptionalValue<float>(Rate);
+		const auto ExtentValue = Store.GetParameterOptionalValue<FVector3f>(Extent);
+		const auto RangeValue = Store.GetParameterOptionalValue<FVector2f>(Range);
+		const auto Motion = Store.GetParameterValue<FVector3f>(Velocity);
+		const auto Grid = FIntPoint(int32(Sprite->SubImageSize.X), int32(Sprite->SubImageSize.Y));
+		const bool bValidGrid = Grid.X > 0 && Grid.Y > 0 && int64(Grid.X) * Grid.Y <= (1 << 24);
+		const bool bFrameLinked = bValidGrid
+			&& HasFlipbookExpression(Source->NodeGraph, TEXT("Particles.SubImageIndex"), MakeFlipbookFrameExpression(Grid, Sprite->bSubImageBlend))
+			&& Sprite->SubImageIndexBinding.GetParamMapBindableVariable().GetName() == TEXT("Particles.SubImageIndex");
+		const bool bFrameDefaultsValid = RangeValue.IsSet() && bValidGrid && RangeValue->X >= 0
+			&& RangeValue->X <= RangeValue->Y && RangeValue->Y < int64(Grid.X) * Grid.Y;
+		const bool bRateLinked = HasFlipbookRateLink(Source->NodeGraph, Rate);
+		const bool bExtentLinked = HasFlipbookExpression(Source->NodeGraph, TEXT("Particles.FlipbookOrigin"),
+			TEXT("(Particles.FlipbookSeed * 2.0 - 1.0) * User.SpawnHalfExtent"))
+			&& HasFlipbookExpression(Source->NodeGraph, TEXT("Particles.Position"), TEXT("Particles.FlipbookOrigin"));
+		const bool bMotionLinked = HasFlipbookExpression(Source->NodeGraph, TEXT("Particles.Position"),
+			TEXT("Particles.FlipbookOrigin + User.LocalVelocity * Particles.Age"));
+		const bool bMaterialBound = Material && Material == Sprite->Material.Get();
+		Json.SetStringField(TEXT("preset"), TEXT("LocalSpriteFlipbook"));
+		Json.SetBoolField(TEXT("localSpace"), Data->bLocalSpace);
+		Json.SetBoolField(TEXT("spawnRateLinked"), bRateLinked);
+		Json.SetBoolField(TEXT("spawnHalfExtentLinked"), bExtentLinked);
+		Json.SetBoolField(TEXT("localVelocityLinked"), bMotionLinked);
+		Json.SetBoolField(TEXT("subImageIndexLinked"), bFrameLinked);
+		Json.SetBoolField(TEXT("userMaterial"), bMaterialBound);
+		Json.SetStringField(TEXT("materialParameter"), MaterialVariable.GetName().ToString());
+		Json.SetStringField(TEXT("defaultMaterial"), Material ? Material->GetPathName() : FString());
+		Json.SetStringField(TEXT("facingMode"), Sprite->FacingMode == ENiagaraSpriteFacingMode::CustomFacingVector
+			? TEXT("LocalAxes") : TEXT("Camera"));
+		Json.SetBoolField(TEXT("blendFrames"), Sprite->bSubImageBlend);
+		const auto Numbers = [](std::initializer_list<double> Values)
+		{
+			TArray<TSharedPtr<FJsonValue>> Result;
+			for (double Value : Values) Result.Add(MakeShared<FJsonValueNumber>(Value));
+			return Result;
+		};
+		Json.SetArrayField(TEXT("atlasSize"), Numbers({double(Grid.X), double(Grid.Y)}));
+		Json.SetArrayField(TEXT("localVelocity"), Numbers({Motion.X, Motion.Y, Motion.Z}));
+		if (RateValue.IsSet()) Json.SetNumberField(TEXT("spawnRate"), *RateValue);
+		if (ExtentValue.IsSet()) Json.SetArrayField(TEXT("spawnHalfExtent"), Numbers({ExtentValue->X, ExtentValue->Y, ExtentValue->Z}));
+		if (RangeValue.IsSet()) Json.SetArrayField(TEXT("frameRange"), Numbers({RangeValue->X, RangeValue->Y}));
+		TSharedRef<FJsonObject> Types = MakeShared<FJsonObject>();
+		if (RateValue.IsSet()) Types->SetStringField(TEXT("User.SpawnRate"), TEXT("float"));
+		if (ExtentValue.IsSet()) Types->SetStringField(TEXT("User.SpawnHalfExtent"), TEXT("vec3"));
+		if (bTypedMaterial) Types->SetStringField(MaterialVariable.GetName().ToString(), TEXT("UMaterialInterface"));
+		Json.SetObjectField(TEXT("parameterTypes"), Types);
+		TArray<TSharedPtr<FJsonValue>> Textures;
+		if (Material)
+		{
+			TArray<UTexture*> Used;
+			Material->GetUsedTextures(Used);
+			for (const UTexture* Texture : Used)
+				if (Texture) Textures.Add(MakeShared<FJsonValueString>(Texture->GetPathName()));
+		}
+		Json.SetArrayField(TEXT("materialTextures"), MoveTemp(Textures));
+		const bool bVerified = Data->bLocalSpace && Data->SimTarget == ENiagaraSimTarget::CPUSim
+			&& bRateLinked && RateValue.IsSet() && *RateValue == 0.f && ExtentValue.IsSet() && bExtentLinked
+			&& bMotionLinked && bMaterialBound && bFrameLinked && bFrameDefaultsValid && System.bFixedBounds;
+		Json.SetBoolField(TEXT("flipbookBindingsVerified"), bVerified);
+		return bVerified;
+	}
+
+	/** 在临时文件通过保存后，以 Windows 不可覆盖的移动原语发布唯一 System。 */
+	bool SaveNewFlipbook(UNiagaraSystem* System, const FString& Filename)
+	{
+		auto& Files = FPlatformFileManager::Get().GetPlatformFile();
+		FPackagePath PublishedPath;
+		if (!FPackagePath::TryFromMountedName(Filename, PublishedPath)
+			|| Files.FileExists(*Filename) || !Files.CreateDirectoryTree(*FPaths::GetPath(Filename))) return false;
+		const FString Temporary = FPaths::CreateTempFilename(*FPaths::ProjectSavedDir(), TEXT("NiagaraFlipbook-"), TEXT(".uasset"));
+		ON_SCOPE_EXIT { if (Files.FileExists(*Temporary)) Files.DeleteFile(*Temporary); };
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = RF_Public | RF_Standalone;
+		Args.SaveFlags = SAVE_NoError | SAVE_KeepDirty;
+		if (!UPackage::SavePackage(System->GetOutermost(), System, *Temporary, Args)
+			|| !Files.MoveFile(*Filename, *Temporary)) return false;
+		System->GetOutermost()->SetLoadedPath(PublishedPath);
+		System->GetOutermost()->SetDirtyFlag(false);
+		FAssetRegistryModule::AssetCreated(System);
+		return true;
+	}
+
+	/** 占用判断也覆盖尚未保存的包，避免重入时替换编辑器中另一位作者的新对象。 */
+	bool IsFlipbookOutputOccupied(const FString& Output, const FString& Filename)
+	{
+		return FindPackage(nullptr, *Output) || FPackageName::DoesPackageExist(Output)
+			|| IFileManager::Get().FileExists(*Filename);
+	}
+
+	/** 从相同合法栈建立项目内资产，只保存经过编译且真实连线的局部发射器。 */
+	UNiagaraSystem* GenerateLocalSpriteFlipbook(const FJsonObject& Json, const FString& Output)
+	{
+		FLocalSpriteFlipbookSpec Spec;
+		FString Error;
+		if (!ParseLocalSpriteFlipbook(Json, Spec, Error) || FPaths::GetBaseFilename(Output) != Spec.Name) return nullptr;
+		const FString Filename = FPackageName::LongPackageNameToFilename(Output, FPackageName::GetAssetPackageExtension());
+		if (IsFlipbookOutputOccupied(Output, Filename))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("LocalSpriteFlipbook output already exists: %s"), *Output);
+			return nullptr;
+		}
+		auto* Material = LoadObject<UMaterialInterface>(nullptr, *Spec.Material);
+		const auto* Atlas = LoadObject<UTexture2D>(nullptr, *Spec.Atlas);
+		auto* Effect = Spec.EffectType.IsEmpty() ? nullptr : LoadObject<UNiagaraEffectType>(nullptr, *Spec.EffectType);
+		auto* Minimal = LoadObject<UNiagaraEmitter>(nullptr, TEXT("/Niagara/DefaultAssets/Templates/Emitters/Minimal.Minimal"));
+		auto* SpawnRateModule = LoadObject<UNiagaraScript>(nullptr, TEXT("/Niagara/Modules/Emitter/SpawnRate.SpawnRate"));
+		if (!Material || !Atlas || (!Effect && !Spec.EffectType.IsEmpty()) || !Minimal || !SpawnRateModule
+			|| !Material->GetUsageByFlag(MATUSAGE_NiagaraSprites) || Atlas->GetSizeX() <= 0 || Atlas->GetSizeY() <= 0
+			|| Atlas->GetSizeX() % Spec.Grid.X != 0 || Atlas->GetSizeY() % Spec.Grid.Y != 0)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("LocalSpriteFlipbook dependencies or atlas dimensions invalid: %s"), *Output);
+			return nullptr;
+		}
+		TArray<UTexture*> Used;
+		Material->GetUsedTextures(Used);
+		if (!Used.Contains(Atlas))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("LocalSpriteFlipbook material does not use the requested atlas: %s"), *Output);
+			return nullptr;
+		}
+		if (IsFlipbookOutputOccupied(Output, Filename)) return nullptr;
+
+		UPackage* Package = CreatePackage(*Output);
+		FLeafNiagaraBuilder Builder;
+		Builder.System = NewObject<UNiagaraSystem>(Package, *Spec.Name, RF_Public | RF_Standalone | RF_Transactional);
+		bool bPublished = false;
+		ON_SCOPE_EXIT
+		{
+			if (!bPublished)
+			{
+				Builder.System->ClearFlags(RF_Public | RF_Standalone);
+				Builder.System->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
+				Builder.System->MarkAsGarbage();
+				Package->SetDirtyFlag(false);
+				Package->MarkAsGarbage();
+			}
+		};
+		UNiagaraSystemFactoryNew::InitializeSystem(Builder.System, true);
+		FNiagaraEditorUtilities::AddEmitterToSystem(*Builder.System, *Minimal, Minimal->GetExposedVersion().VersionGuid);
+		if (Builder.System->GetEmitterHandles().Num() != 1) return nullptr;
+		const auto& Handle = Builder.System->GetEmitterHandles()[0];
+		Builder.Emitter = Handle.GetInstance().Emitter;
+		const FGuid Version = Handle.GetInstance().Version;
+		auto* Data = Builder.Emitter ? Builder.Emitter->GetEmitterData(Version) : nullptr;
+		auto* Source = Data ? Cast<UNiagaraScriptSource>(Data->GraphSource) : nullptr;
+		if (!Data || !Source || !Source->NodeGraph) return nullptr;
+		Builder.Graph = Source->NodeGraph;
+		Data->bLocalSpace = true;
+		Data->SimTarget = ENiagaraSimTarget::CPUSim;
+		Data->bRequiresPersistentIDs = false;
+
+		TArray<UNiagaraNodeOutput*> Outputs;
+		Builder.Graph->GetNodesOfClass(Outputs);
+		UNiagaraNodeOutput* Spawn = nullptr;
+		UNiagaraNodeOutput* Update = nullptr;
+		UNiagaraNodeOutput* EmitterUpdate = nullptr;
+		for (auto* Node : Outputs)
+		{
+			if (Node->ScriptType == ENiagaraScriptUsage::ParticleSpawnScript) Spawn = Node;
+			if (Node->ScriptType == ENiagaraScriptUsage::ParticleUpdateScript) Update = Node;
+			if (Node->ScriptType == ENiagaraScriptUsage::EmitterUpdateScript) EmitterUpdate = Node;
+		}
+		if (!Spawn || !Update || !EmitterUpdate) return nullptr;
+		const FNiagaraTypeDefinition Float = FNiagaraTypeDefinition::GetFloatDef();
+		const FNiagaraTypeDefinition Vec2 = FNiagaraTypeDefinition::GetVec2Def();
+		const FNiagaraTypeDefinition Vec3 = FNiagaraTypeDefinition::GetVec3Def();
+		const FNiagaraTypeDefinition Position = FNiagaraTypeDefinition::GetPositionDef();
+		Builder.Parameter(Float, TEXT("User.SpawnRate"), 0.f);
+		Builder.Parameter(Vec3, TEXT("User.SpawnHalfExtent"), Spec.SpawnExtent);
+		Builder.Parameter(Vec3, TEXT("User.LocalVelocity"), Spec.Velocity);
+		Builder.Parameter(Vec2, TEXT("User.Lifetime"), Spec.Lifetime);
+		Builder.Parameter(Vec2, TEXT("User.SizeRange"), Spec.SpriteSize);
+		Builder.Parameter(Vec2, TEXT("User.FrameRange"), FVector2f(float(Spec.Frames.X), float(Spec.Frames.Y)));
+		const FNiagaraVariable MaterialVariable(FNiagaraTypeDefinition(UMaterialInterface::StaticClass()), Spec.MaterialParameter);
+		Builder.System->GetExposedParameters().AddParameter(MaterialVariable);
+		Builder.System->GetExposedParameters().SetUObject(Material, MaterialVariable);
+		auto* Rate = FNiagaraStackGraphUtilities::AddScriptModuleToStack(SpawnRateModule, *EmitterUpdate);
+		if (!Rate) return nullptr;
+		const auto RateHandle = FNiagaraParameterHandle::CreateAliasedModuleParameterHandle(FNiagaraParameterHandle(TEXT("Module.SpawnRate")), Rate);
+		auto& RatePin = FNiagaraStackGraphUtilities::GetOrCreateStackFunctionInputOverridePin(*Rate, RateHandle, Float, FGuid(), FGuid());
+		FNiagaraStackGraphUtilities::SetLinkedParameterValueForFunctionInput(RatePin, FNiagaraVariable(Float, TEXT("User.SpawnRate")), {});
+		Builder.Assign(*Spawn, Vec3, TEXT("Particles.FlipbookSeed"),
+			TEXT("frac(sin(((float)Particles.UniqueID + 1.0) * float3(12.9898, 78.233, 39.425)) * 43758.5453)"));
+		Builder.Assign(*Spawn, Float, TEXT("Particles.Lifetime"), TEXT("lerp(User.Lifetime.x, User.Lifetime.y, Particles.FlipbookSeed.x)"));
+		Builder.Assign(*Spawn, FNiagaraTypeDefinition::GetColorDef(), TEXT("Particles.Color"), TEXT("float4(1.0, 1.0, 1.0, 1.0)"));
+		Builder.Assign(*Spawn, Position, TEXT("Particles.FlipbookOrigin"), TEXT("(Particles.FlipbookSeed * 2.0 - 1.0) * User.SpawnHalfExtent"));
+		Builder.Assign(*Spawn, Position, TEXT("Particles.Position"), TEXT("Particles.FlipbookOrigin"));
+		Builder.Assign(*Update, Position, TEXT("Particles.Position"), TEXT("Particles.FlipbookOrigin + User.LocalVelocity * Particles.Age"));
+		const FString Frame = MakeFlipbookFrameExpression(Spec.Grid, Spec.bBlendFrames);
+		for (auto* Node : {Spawn, Update})
+		{
+			Builder.Assign(*Node, Float, TEXT("Particles.SubImageIndex"), Frame);
+			Builder.Assign(*Node, Vec2, TEXT("Particles.SpriteSize"),
+				TEXT("float2(1.0, 1.0) * lerp(User.SizeRange.x, User.SizeRange.y, saturate(Particles.Age / Particles.Lifetime))"));
+		}
+		if (Spec.bLocalFacing)
+		{
+			Builder.Assign(*Spawn, Vec3, TEXT("Particles.SpriteFacing"), TEXT("float3(0.0, 1.0, 0.0)"));
+			Builder.Assign(*Spawn, Vec3, TEXT("Particles.SpriteAlignment"), TEXT("float3(0.0, 0.0, 1.0)"));
+		}
+
+		const auto OldRenderers = Data->GetRenderers();
+		for (auto* Old : OldRenderers) Builder.Emitter->RemoveRenderer(Old, Version);
+		auto* Sprite = NewObject<UNiagaraSpriteRendererProperties>(Builder.Emitter);
+		Sprite->Material = Material;
+		Sprite->MaterialUserParamBinding.Parameter = MaterialVariable;
+		Sprite->FacingMode = Spec.bLocalFacing ? ENiagaraSpriteFacingMode::CustomFacingVector : ENiagaraSpriteFacingMode::FaceCamera;
+		Sprite->Alignment = Spec.bLocalFacing ? ENiagaraSpriteAlignment::CustomAlignment : ENiagaraSpriteAlignment::Unaligned;
+		Sprite->SubImageSize = FVector2D(Spec.Grid.X, Spec.Grid.Y);
+		Sprite->bSubImageBlend = Spec.bBlendFrames;
+		Builder.Emitter->AddRenderer(Sprite, Version);
+		Data->FixedBounds = Spec.Bounds;
+		Builder.System->bFixedBounds = true;
+		Builder.System->SetFixedBounds(Spec.Bounds);
+		if (Effect) Builder.System->SetEffectType(Effect);
+
+		Builder.System->RequestCompile(true);
+		Builder.System->WaitForCompilationComplete(false, false);
+		const TArray<UNiagaraScript*> Scripts = {Builder.System->GetSystemSpawnScript(), Builder.System->GetSystemUpdateScript(),
+			Data->SpawnScriptProps.Script.Get(), Data->UpdateScriptProps.Script.Get()};
+		bool bScriptsCompiled = true;
+		for (const auto* Script : Scripts)
+		{
+			const auto Status = Script ? Script->GetLastCompileStatus() : ENiagaraScriptCompileStatus::NCS_Error;
+			if (Status == ENiagaraScriptCompileStatus::NCS_UpToDate || Status == ENiagaraScriptCompileStatus::NCS_UpToDateWithWarnings)
+				continue;
+			bScriptsCompiled = false;
+			if (Script)
+				UE_LOG(LogTemp, Warning, TEXT("LocalSpriteFlipbook script %s: %s"), *Script->GetName(), *Script->GetVMExecutableData().ErrorMsg);
+		}
+		TSharedRef<FJsonObject> Readback = MakeShared<FJsonObject>();
+		if (!bScriptsCompiled || !Builder.System->IsValid() || !Builder.System->IsReadyToRun() || Builder.System->GetEmitterCompiledData().Num() != 1
+			|| Builder.System->GetEmitterSpawnInfoAccessors(0).IsEmpty() || !DescribeLocalSpriteFlipbook(*Builder.System, *Readback))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("LocalSpriteFlipbook compile or binding verification failed: %s"), *Output);
+			return nullptr;
+		}
+		bPublished = SaveNewFlipbook(Builder.System, Filename);
+		if (!bPublished) UE_LOG(LogTemp, Warning, TEXT("LocalSpriteFlipbook could not save a fresh output: %s"), *Output);
+		return bPublished ? Builder.System : nullptr;
+	}
+}
+
 // 外部作者 JSON 在唯一入口校验类型、有限数值和完整轨迹；效果大小、密度和裁剪预算由配置决定。
 bool UNiagaraJsonGenerator::ValidateJsonDefinition(const FString& Document, FString& OutError)
 {
@@ -128,10 +582,18 @@ bool UNiagaraJsonGenerator::ValidateJsonDefinition(const FString& Document, FStr
 	double Version = 0;
 	FString Preset;
 	if (!Json->TryGetNumberField(TEXT("SchemaVersion"), Version) || Version != 1
-		|| !Json->TryGetStringField(TEXT("Preset"), Preset)
-        || (Preset != TEXT("LeafFall") && Preset != TEXT("SmokeSprite")))
+		|| !Json->TryGetStringField(TEXT("Preset"), Preset))
 	{
-		OutError = TEXT("Only SchemaVersion=1, Preset=LeafFall or SmokeSprite is supported."); return false;
+		OutError = TEXT("Expected SchemaVersion=1 and a supported Preset."); return false;
+	}
+	if (Preset == TEXT("LocalSpriteFlipbook"))
+	{
+		FLocalSpriteFlipbookSpec Spec;
+		return ParseLocalSpriteFlipbook(*Json, Spec, OutError);
+	}
+	if (Preset != TEXT("LeafFall") && Preset != TEXT("SmokeSprite"))
+	{
+		OutError = TEXT("Supported presets are LeafFall, SmokeSprite and LocalSpriteFlipbook."); return false;
 	}
     const bool bSmoke = Preset == TEXT("SmokeSprite");
     TSet<FString> Allowed = {TEXT("SchemaVersion"), TEXT("Preset"), TEXT("Name"),
@@ -306,6 +768,7 @@ FString UNiagaraJsonGenerator::DescribeSystem(UNiagaraSystem* System)
 		Json->SetNumberField(TEXT("maxInstances"), Settings.bCullMaxInstanceCount ? Settings.MaxInstances : 0);
 		Json->SetNumberField(TEXT("cullDistance"), Settings.bCullByDistance ? Settings.MaxDistance : 0);
 	}
+	DescribeLocalSpriteFlipbook(*System, *Json);
 	FString Report;
 	FJsonSerializer::Serialize(Json, TJsonWriterFactory<>::Create(&Report));
 	return Report;
@@ -324,6 +787,8 @@ UNiagaraSystem* UNiagaraJsonGenerator::GenerateFromJson(const FString& JsonPath,
 	}
 	TSharedPtr<FJsonObject> Json;
 	FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Document), Json);
+	if (Json->GetStringField(TEXT("Preset")) == TEXT("LocalSpriteFlipbook"))
+		return GenerateLocalSpriteFlipbook(*Json, OutputAssetPath);
     const bool bSmoke = Json->GetStringField(TEXT("Preset")) == TEXT("SmokeSprite");
 	if (FPaths::GetBaseFilename(OutputAssetPath) != Json->GetStringField(TEXT("Name"))
 		|| FPaths::GetPath(Json->GetStringField(TEXT("EffectTypePath"))) != FPaths::GetPath(OutputAssetPath)) return nullptr;
