@@ -376,6 +376,8 @@ def _apply_material_properties(mat, properties):
         "Unlit": unreal.MaterialShadingModel.MSM_UNLIT,
         "Subsurface": unreal.MaterialShadingModel.MSM_SUBSURFACE,
     }
+    if shading == "TwoSidedFoliage":
+        shading_map[shading] = unreal.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE
     if shading in shading_map:
         mat.set_editor_property("ShadingModel", shading_map[shading])
 
@@ -671,6 +673,8 @@ def _get_input_index(pin_name):
 
 def _get_material_property(pin_name):
     """材质输出引脚名 → MaterialProperty 枚举"""
+    if pin_name == "SubsurfaceColor":
+        return unreal.MaterialProperty.MP_SUBSURFACE_COLOR
     prop_map = {
         "BaseColor": unreal.MaterialProperty.MP_BASE_COLOR,
         "Metallic": unreal.MaterialProperty.MP_METALLIC,
